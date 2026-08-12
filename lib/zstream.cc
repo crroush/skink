@@ -1,7 +1,6 @@
 // Copyright 2022 Google LLC
 // Author: Sean McAllister
 
-#include <absl/base/attributes.h>
 #include <skink/memcpy.h>
 #include <skink/zstream.h>
 
@@ -14,14 +13,9 @@ zstream::~zstream() {
   wrclose();
 
   // Wait for readers to detach.
-  const auto no_readers = [this]() {
-    DEBUG(reader_lock_.AssertReaderHeld());
-    return readers_.empty();
-  };
-
-  reader_lock_.WriterLock();
-  reader_lock_.Await(absl::Condition(&no_readers));
-  reader_lock_.WriterUnlock();
+  writer_mutex_lock lock(reader_lock_);
+  readers_changed_.wait(
+      lock, [this]() SK_NO_THREAD_SAFETY_ANALYSIS { return readers_.empty(); });
 }
 
 void zstream::MappedBuffer::map(ssize_t size) {
@@ -85,7 +79,7 @@ bool zstream::resize(ssize_t nbytes) {
   }
 
   // Take out an exclusive lock on the buffer to resize it.
-  absl::WriterMutexLock lock(&buffer_lock_);
+  writer_mutex_lock lock(buffer_lock_);
 
   // Check the size again now that we have the lock.
   if (nbytes <= buffer_.size()) {
@@ -120,12 +114,12 @@ bool zstream::resize(ssize_t nbytes) {
 
   // Releasing the lock on readers_ will notify any waiting writers that
   // there's more space available now.
-  absl::ReaderMutexLock rdlock(&reader_lock_);
+  reader_mutex_lock rdlock(reader_lock_);
   return true;
 }
 
 ssize_t zstream::write(const void *ptr, ssize_t nbytes) {
-  absl::ReaderMutexLock lock(&buffer_lock_);
+  reader_mutex_lock lock(buffer_lock_);
 
   // Cast to char pointer so we can do arithmetic.
   const char *cptr = static_cast<const char *>(ptr);
@@ -152,10 +146,10 @@ void *zstream::wborrow(ssize_t size) {
   DCHECK(size > 0);
   resize(2 * size);
 
-  buffer_lock_.ReaderLock();
+  buffer_lock_.lock_shared();
   ssize_t navail = await_write_space(size);
   if (navail < size) {
-    buffer_lock_.ReaderUnlock();
+    buffer_lock_.unlock_shared();
     return nullptr;
   }
 
@@ -164,9 +158,8 @@ void *zstream::wborrow(ssize_t size) {
 }
 
 void zstream::wrelease(ssize_t size) {
-  DEBUG(buffer_lock_.AssertReaderHeld());
   wroffset_ += size;
-  buffer_lock_.ReaderUnlock();
+  buffer_lock_.unlock_shared();
 }
 
 ssize_t zstream::await_write_space(ssize_t min_bytes) {
@@ -196,9 +189,9 @@ ssize_t zstream::await_write_space(ssize_t min_bytes) {
   navail = buffer_.size() - (wroffset - rdoffset);
   if (navail < min_bytes) {
     while (navail < min_bytes) {
-      buffer_lock_.ReaderUnlock();
+      buffer_lock_.unlock_shared();
       usleep(1000);
-      buffer_lock_.ReaderLock();
+      buffer_lock_.lock_shared();
 
       navail = buffer_.size() - (wroffset - min_read_offset_);
     }
@@ -217,12 +210,12 @@ ssize_t zstream::read(int id, void *ptr, ssize_t nbytes, ssize_t ncons) {
     resize(2 * (nbytes - ncons));
   }
 
-  absl::ReaderMutexLock lock0(&buffer_lock_);
+  reader_mutex_lock lock0(buffer_lock_);
 
   // Lookup current offset value.
   int64_t offset;
   {
-    absl::ReaderMutexLock lock1(&reader_lock_);
+    reader_mutex_lock lock1(reader_lock_);
     auto iter = readers_.find(id);
     if (iter == readers_.end()) {
       return -1;
@@ -258,7 +251,7 @@ ssize_t zstream::read(int id, void *ptr, ssize_t nbytes, ssize_t ncons) {
 
 bool zstream::skip(int id, ssize_t nbytes) {
   if (nbytes > 0) {
-    absl::ReaderMutexLock lock0(&buffer_lock_);
+    reader_mutex_lock lock0(buffer_lock_);
     inc_reader(id, nbytes);
   }
   return true;
@@ -269,14 +262,14 @@ sizeptr<const void> zstream::rborrow(int id, ssize_t size) {
   DCHECK(size > 0);
   resize(2 * size);
 
-  buffer_lock_.ReaderLock();
+  buffer_lock_.lock_shared();
 
   int64_t offset;
   {
-    absl::ReaderMutexLock lock(&reader_lock_);
+    reader_mutex_lock lock(reader_lock_);
     auto iter = readers_.find(id);
     if (iter == readers_.end()) {
-      buffer_lock_.ReaderUnlock();
+      buffer_lock_.unlock_shared();
       return {};
     }
     offset = iter->second.value();
@@ -285,7 +278,7 @@ sizeptr<const void> zstream::rborrow(int id, ssize_t size) {
   ssize_t navail = await_data(offset, size);
   if (navail < size) {
     // Not enough data, report what we could borrow.
-    buffer_lock_.ReaderUnlock();
+    buffer_lock_.unlock_shared();
     return { nullptr, navail };
   }
 
@@ -294,8 +287,7 @@ sizeptr<const void> zstream::rborrow(int id, ssize_t size) {
 }
 
 void zstream::rrelease(int id, ssize_t size) {
-  DEBUG(buffer_lock_.AssertReaderHeld());
-  buffer_lock_.ReaderUnlock();
+  buffer_lock_.unlock_shared();
   skip(id, size);
 }
 
@@ -318,15 +310,15 @@ ssize_t zstream::await_data(int64_t offset, ssize_t min_bytes) {
   if (navail < min_bytes) {
     int64_t min_offset = wroffset + (min_bytes - navail);
 
-    buffer_lock_.ReaderUnlock();
+    buffer_lock_.unlock_shared();
     navail = wroffset_.AwaitGe(min_offset) - offset;
-    buffer_lock_.ReaderLock();
+    buffer_lock_.lock_shared();
   }
   return navail;
 }
 
 int zstream::add_reader() {
-  absl::WriterMutexLock lock(&reader_lock_);
+  writer_mutex_lock lock(reader_lock_);
 
   bool no_readers = readers_.empty();
 
@@ -348,7 +340,7 @@ int zstream::add_reader() {
 }
 
 void zstream::del_reader(int id) {
-  absl::WriterMutexLock lock(&reader_lock_);
+  writer_mutex_lock lock(reader_lock_);
 
   auto iter = readers_.find(id);
   if (iter == readers_.end()) {
@@ -356,6 +348,7 @@ void zstream::del_reader(int id) {
   }
   int64_t offset = iter->second;
   readers_.erase(iter);
+  readers_changed_.notify_all();
 
   // Update the minimum read offset in case this reader was the blocker.
   if (!readers_.empty()) {
@@ -377,7 +370,7 @@ void zstream::del_reader(int id) {
 }
 
 void zstream::inc_reader(int id, int64_t nbytes) {
-  absl::ReaderMutexLock lock(&reader_lock_);
+  reader_mutex_lock lock(reader_lock_);
   auto iter = readers_.find(id);
   if (iter == readers_.end()) {
     return;

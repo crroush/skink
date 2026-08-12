@@ -17,12 +17,10 @@
 //
 // See <http://creativecommons.org/publicdomain/zero/1.0/>.
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-
-#include <absl/base/attributes.h>
-#include <absl/numeric/bits.h>
 
 namespace sk {
 
@@ -158,7 +156,7 @@ struct xoros256ss : prng_base<xoros256ss> {
 
   // Generates a new random 64-bit value.
   uint64_t operator()() {
-    uint64_t val = absl::rotl(s_[1] * 5, 7) * 9;
+    uint64_t val = std::rotl(s_[1] * 5, 7) * 9;
 
     uint64_t tt = s_[1] << 17;
     s_[2] ^= s_[0];
@@ -166,7 +164,7 @@ struct xoros256ss : prng_base<xoros256ss> {
     s_[1] ^= s_[2];
     s_[0] ^= s_[3];
     s_[2] ^= tt;
-    s_[3] = absl::rotl(s_[3], 45);
+    s_[3] = std::rotl(s_[3], 45);
     return val;
   }
 

@@ -5,17 +5,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 
 #include <skink/sizeptr.h>
 #include <skink/spinlock.h>
+#include <skink/thread_annotations.h>
 
 // third party libraries
-#include <absl/base/optimization.h>
-#include <absl/base/thread_annotations.h>
-#include <absl/container/flat_hash_map.h>
-#include <absl/synchronization/mutex.h>
 #include <spdlog/spdlog.h>
 
 // linux
@@ -25,12 +26,12 @@
 
 #ifndef NDEBUG
 #define DEBUG(x) x
-#define DCHECK(condition)                   \
-  do {                                      \
-    if (ABSL_PREDICT_FALSE(!(condition))) { \
-      SPDLOG_ERROR(#condition);             \
-      assert(false);                        \
-    }                                       \
+#define DCHECK(condition)       \
+  do {                          \
+    if (!(condition)) {         \
+      SPDLOG_ERROR(#condition); \
+      assert(false);            \
+    }                           \
   } while (0)
 #else
 #define DEBUG(x)
@@ -159,15 +160,15 @@ struct zstream {
   ~zstream();
 
   // Returns current size of buffer, in bytes.
-  ssize_t size() const ABSL_LOCKS_EXCLUDED(buffer_lock_) {
+  ssize_t size() const SK_LOCKS_EXCLUDED(buffer_lock_) {
     DCHECK(!failed());
-    absl::ReaderMutexLock lock(&buffer_lock_);
+    reader_mutex_lock lock(buffer_lock_);
     return buffer_.size();
   }
 
   // Returns true if the zcbuffer has failed to map memory somehow.
-  bool failed() const ABSL_LOCKS_EXCLUDED(buffer_lock_) {
-    absl::ReaderMutexLock lock(&buffer_lock_);
+  bool failed() const SK_LOCKS_EXCLUDED(buffer_lock_) {
+    reader_mutex_lock lock(buffer_lock_);
     return buffer_.data() == nullptr;
   }
 
@@ -180,17 +181,17 @@ struct zstream {
   void wrclose() { wroffset_.close(); }
 
   // Adds a reader to the buffer and returns an integer identifying it.
-  int add_reader() ABSL_LOCKS_EXCLUDED(reader_lock_);
+  int add_reader() SK_LOCKS_EXCLUDED(reader_lock_);
 
   // Removes a given reader from the buffer.  Noop if no such reader exists.
-  void del_reader(int id) ABSL_LOCKS_EXCLUDED(reader_lock_);
+  void del_reader(int id) SK_LOCKS_EXCLUDED(reader_lock_);
 
   // Ensures that the buffer is large enough that it can accommodate borrowing
   // memory of at least the given size bytes.  The buffer size is never shrunk
   // so this may be a noop if it is already large enough.
   //
   // Returns true on success, false if the buffer couldn't be resized.
-  bool resize(ssize_t nbytes) ABSL_LOCKS_EXCLUDED(buffer_lock_);
+  bool resize(ssize_t nbytes) SK_LOCKS_EXCLUDED(buffer_lock_);
 
   // Writes bytes to the stream.  If not enough space is available, blocks
   // until all the data is written.  If all the readers are removed before
@@ -198,7 +199,7 @@ struct zstream {
   //
   // Returns number of bytes actually written (-1 on error).
   ssize_t write(const void *ptr, ssize_t nbytes)
-      ABSL_LOCKS_EXCLUDED(buffer_lock_);
+      SK_LOCKS_EXCLUDED(buffer_lock_);
 
   // Reads a given number of bytes from the buffer using the given reader
   // offset.  Blocks until all data requested is read, unless the writer is
@@ -216,24 +217,24 @@ struct zstream {
   //
   // Returns the number of bytes actually read.
   ssize_t read(int id, void *ptr, ssize_t nbytes, ssize_t ncons = -1)
-      ABSL_LOCKS_EXCLUDED(buffer_lock_, reader_lock_);
+      SK_LOCKS_EXCLUDED(buffer_lock_, reader_lock_);
 
   // Skip the given number of bytes for the given reader.  The read offset is
   // moved forward and the data is no longer accessible to this reader.
   //
   // Returns false if no such reader exists.
-  bool skip(int id, ssize_t nbytes) ABSL_LOCKS_EXCLUDED(buffer_lock_);
+  bool skip(int id, ssize_t nbytes) SK_LOCKS_EXCLUDED(buffer_lock_);
 
   // Borrow memory for reading from the current offset of the reader.
   //
   // All rborrows that return a non-null pointer must be paired with a
   // rrelease().
   sizeptr<const void> rborrow(int id,
-                              ssize_t size) ABSL_NO_THREAD_SAFETY_ANALYSIS;
+                              ssize_t size) SK_NO_THREAD_SAFETY_ANALYSIS;
 
   // Release memory borrowed with rborrow back to the buffer, advances the
   // read offset by the given size and releases locks.
-  void rrelease(int id, ssize_t size);
+  void rrelease(int id, ssize_t size) SK_NO_THREAD_SAFETY_ANALYSIS;
 
   // Borrow memory for writing from the current write offset.  If the
   // requested size can't be granted (due to all the readers detaching),
@@ -241,11 +242,11 @@ struct zstream {
   //
   // All wborrows that return a non-null pointer must be paired with a
   // following wrelease.
-  void *wborrow(ssize_t size) ABSL_NO_THREAD_SAFETY_ANALYSIS;
+  void *wborrow(ssize_t size) SK_NO_THREAD_SAFETY_ANALYSIS;
 
   // Release memory borrowed with wborrow().  Size is the number of bytes
   // actually written to the buffer.
-  void wrelease(ssize_t size);
+  void wrelease(ssize_t size) SK_NO_THREAD_SAFETY_ANALYSIS;
 
  private:
   // A memory-mapped pointer and size that can unmap itself.
@@ -328,70 +329,67 @@ struct zstream {
   struct Offset {
     Offset(int64_t value = 0) : value_(value) {}
 
-    Offset(const Offset &b) ABSL_LOCKS_EXCLUDED(lock_, b.lock_)
+    Offset(const Offset &b) SK_LOCKS_EXCLUDED(lock_, b.lock_)
         : value_(static_cast<int64_t>(b)) {}
 
-    Offset(Offset &&b) ABSL_LOCKS_EXCLUDED(lock_, b.lock_)
+    Offset(Offset &&b) SK_LOCKS_EXCLUDED(lock_, b.lock_)
         : value_(static_cast<int64_t>(b)) {}
 
     // Get the underlying value atomicly without a lock.
-    int64_t value() const ABSL_NO_THREAD_SAFETY_ANALYSIS { return value_; }
+    int64_t value() const SK_NO_THREAD_SAFETY_ANALYSIS { return value_; }
 
     // Mark the offset as closed.
-    void close() ABSL_LOCKS_EXCLUDED(lock_) {
-      absl::WriterMutexLock lock(&lock_);
+    void close() SK_LOCKS_EXCLUDED(lock_) {
+      writer_mutex_lock lock(lock_);
       closed_.store(true, std::memory_order_release);
+      changed_.notify_all();
     }
 
     // Mark the offset as open again and allow it to be used.
-    void open() ABSL_LOCKS_EXCLUDED(lock_) {
-      absl::WriterMutexLock lock(&lock_);
+    void open() SK_LOCKS_EXCLUDED(lock_) {
+      writer_mutex_lock lock(lock_);
       closed_.store(false, std::memory_order_release);
+      changed_.notify_all();
     }
 
     // Returns true if the offset has been shutdown.
-    bool closed() const ABSL_NO_THREAD_SAFETY_ANALYSIS {
-      return closed_.load(std::memory_order_acquire);
-    }
-
-    // Set the underlying value atomicly.  Requires that the lock is held.
-    void set_atomic(int64_t value) ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) {
-      DCHECK(!closed());
-      value_ = value;
-    }
+    bool closed() const { return closed_.load(std::memory_order_acquire); }
 
     operator int64_t() const { return value(); }
 
-    Offset &operator=(int64_t value) ABSL_LOCKS_EXCLUDED(lock_) {
+    Offset &operator=(int64_t value) SK_LOCKS_EXCLUDED(lock_) {
       DCHECK(!closed());
-      absl::WriterMutexLock lock(&lock_);
+      writer_mutex_lock lock(lock_);
       value_ = value;
+      changed_.notify_all();
       return *this;
     }
 
-    Offset &operator+=(int64_t val) ABSL_LOCKS_EXCLUDED(lock_) {
+    Offset &operator+=(int64_t val) SK_LOCKS_EXCLUDED(lock_) {
       DCHECK(!closed());
-      absl::WriterMutexLock lock(&lock_);
+      writer_mutex_lock lock(lock_);
       value_ = value_ + val;
+      changed_.notify_all();
       return *this;
     }
 
     // Set the value to v if v is greater than the current value, otherwise
     // do nothing.  Return the current value.
-    int64_t SetMax(int64_t v) ABSL_LOCKS_EXCLUDED(lock_) {
+    int64_t SetMax(int64_t v) SK_LOCKS_EXCLUDED(lock_) {
       DCHECK(!closed());
       int64_t curval = value();
       if (v <= curval) {
         return curval;
       }
 
-      lock_.WriterLock();
+      writer_mutex_lock lock(lock_);
       curval = value();
       if (v > curval) {
         value_ = v;
         curval = v;
       }
-      lock_.WriterUnlock();
+      lock.unlock();
+      changed_.notify_all();
       return curval;
     }
 
@@ -400,7 +398,7 @@ struct zstream {
     //
     // Returns the current value which is always >= v unless the writer has
     // closed.
-    int64_t AwaitGe(int64_t v) const ABSL_LOCKS_EXCLUDED(lock_) {
+    int64_t AwaitGe(int64_t v) const SK_LOCKS_EXCLUDED(lock_) {
       // Value is already larger than v or we're closed, return.
       int64_t curval = value();
       if (curval >= v || closed()) {
@@ -408,46 +406,31 @@ struct zstream {
       }
 
       // Lock and wait.
-      absl::ReaderMutexLock lock(&lock_);
-      return AwaitGeLocked(v);
+      reader_mutex_lock lock(lock_);
+      changed_.wait(lock, [this, v]() SK_NO_THREAD_SAFETY_ANALYSIS {
+        return value_ >= v || closed_;
+      });
+      return value_;
     }
-
-    // Synchronized part of AwaitGe.
-    int64_t AwaitGeLocked(int64_t v) const ABSL_SHARED_LOCKS_REQUIRED(lock_) {
-      int64_t curval = value_;
-      if (curval < v) {
-        const auto ready = [this, v]() {
-          DEBUG(lock_.AssertReaderHeld());
-          return value_ >= v || closed_;
-        };
-        lock_.Await(absl::Condition(&ready));
-        curval = value_;
-      }
-      return curval;
-    }
-
-    void Lock() const ABSL_EXCLUSIVE_LOCK_FUNCTION(lock_) {
-      lock_.WriterLock();
-    }
-
-    void Unlock() const ABSL_UNLOCK_FUNCTION(lock_) { lock_.WriterUnlock(); }
 
    private:
-    mutable absl::Mutex lock_;
-    ABSL_GUARDED_BY(lock_) AtomicInt64 value_;
-    ABSL_GUARDED_BY(lock_) std::atomic<bool> closed_ = false;
+    mutable shared_mutex lock_;
+    mutable std::condition_variable_any changed_;
+    AtomicInt64 value_ SK_GUARDED_BY(lock_);
+    std::atomic<bool> closed_ = false;
   };
 
-  ABSL_CACHELINE_ALIGNED mutable absl::Mutex buffer_lock_;
-  ABSL_CACHELINE_ALIGNED mutable absl::Mutex reader_lock_;
-  ABSL_CACHELINE_ALIGNED Offset wroffset_        = 0;
-  ABSL_CACHELINE_ALIGNED Offset min_read_offset_ = 0;
+  alignas(64) mutable shared_mutex buffer_lock_;
+  alignas(64) mutable shared_mutex reader_lock_;
+  mutable std::condition_variable_any readers_changed_;
+  alignas(64) Offset wroffset_        = 0;
+  alignas(64) Offset min_read_offset_ = 0;
 
-  ABSL_GUARDED_BY(buffer_lock_) MappedBuffer buffer_;
-  ABSL_GUARDED_BY(reader_lock_) absl::flat_hash_map<int, AtomicInt64> readers_;
-  ABSL_GUARDED_BY(reader_lock_) int reader_oneup_ = 0;
+  MappedBuffer buffer_ SK_GUARDED_BY(buffer_lock_);
+  std::unordered_map<int, AtomicInt64> readers_ SK_GUARDED_BY(reader_lock_);
+  int reader_oneup_ SK_GUARDED_BY(reader_lock_) = 0;
 
-  spinlock reader_scan_lock_ ABSL_ACQUIRED_AFTER(reader_lock_);
+  spinlock reader_scan_lock_ SK_ACQUIRED_AFTER(reader_lock_);
 
   // How much to spin before falling back to mutex for synchronization.  This
   // trades off CPU usage and throughput.  More spinning will burn more CPU
@@ -458,12 +441,11 @@ struct zstream {
   bool wrclosed() { return wroffset_.closed(); }
 
   // Increment a read offset.
-  void inc_reader(int id, int64_t nbytes)
-      ABSL_SHARED_LOCKS_REQUIRED(buffer_lock_)
-          ABSL_LOCKS_EXCLUDED(reader_lock_);
+  void inc_reader(int id, int64_t nbytes) SK_SHARED_LOCKS_REQUIRED(buffer_lock_)
+      SK_LOCKS_EXCLUDED(reader_lock_);
 
   // Return current space in bytes available for writing.
-  int64_t wravail() const ABSL_SHARED_LOCKS_REQUIRED(buffer_lock_) {
+  int64_t wravail() const SK_SHARED_LOCKS_REQUIRED(buffer_lock_) {
     return buffer_.size() - (wroffset_ - min_read_offset_);
   }
 
@@ -473,13 +455,13 @@ struct zstream {
   // Block until the given number of bytes are available for writing.  If all
   // the readers are removed before space becomes available, returns -1.
   ssize_t await_write_space(ssize_t min_bytes)
-      ABSL_SHARED_LOCKS_REQUIRED(buffer_lock_);
+      SK_SHARED_LOCKS_REQUIRED(buffer_lock_);
 
   // Wait for the given number of bytes to become available for reading.  If
   // the writer is closed before all the space becomes available, may return a
   // short count.
   ssize_t await_data(int64_t offset, ssize_t min_bytes)
-      ABSL_SHARED_LOCKS_REQUIRED(buffer_lock_);
+      SK_SHARED_LOCKS_REQUIRED(buffer_lock_);
 };
 
 }  // namespace sk

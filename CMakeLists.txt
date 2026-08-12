@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
 
 # Prefer clang when present.
 find_program(CMAKE_C_COMPILER NAMES   $ENV{CC}  clang   gcc PATHS ENV PATH NO_DEFAULT_PATH)
@@ -6,16 +6,17 @@ find_program(CMAKE_CXX_COMPILER NAMES $ENV{CXX} clang++ g++ PATHS ENV PATH NO_DE
 
 project(skink LANGUAGES C CXX ASM)
 
-set(ABSL_PROPAGATE_CXX_STD on)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# cmake package manager
-include(cmake/CPM.cmake)
-add_subdirectory(third-party)
+# Use distribution-provided build dependencies.
+find_package(benchmark REQUIRED)
+find_package(CLI11 CONFIG REQUIRED)
+find_package(GTest REQUIRED)
+find_package(spdlog REQUIRED)
 
-# Enable test discovery, this should come after third-party so we don't execute
-# all of _their_ tests as well.
 enable_testing()
 
 # Default compile options, enable all warnings and minimum line table debug info

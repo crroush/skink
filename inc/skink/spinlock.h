@@ -4,7 +4,8 @@
 #pragma once
 
 #include <atomic>
-#include "absl/base/thread_annotations.h"
+
+#include <skink/thread_annotations.h>
 
 namespace sk {
 
@@ -20,17 +21,17 @@ namespace sk {
 // They should be used very rare for very small critical sections that need to
 // be serialized.
 
-struct ABSL_LOCKABLE spinlock {
+struct SK_CAPABILITY("mutex") spinlock {
   spinlock() = default;
 
   spinlock(const spinlock &) = delete;
   spinlock(spinlock &&)      = delete;
 
-  ~spinlock() ABSL_LOCKS_EXCLUDED(*this) {}
+  ~spinlock() = default;
 
   void operator=(spinlock) = delete;
 
-  void lock() const ABSL_EXCLUSIVE_LOCK_FUNCTION() {
+  void lock() const SK_EXCLUSIVE_LOCK_FUNCTION() {
     while (flag_.exchange(true, std::memory_order_acquire)) {
       while (flag_.load(std::memory_order_relaxed)) {
         __builtin_ia32_pause();
@@ -38,7 +39,7 @@ struct ABSL_LOCKABLE spinlock {
     }
   }
 
-  void unlock() const ABSL_UNLOCK_FUNCTION() {
+  void unlock() const SK_UNLOCK_FUNCTION() {
     flag_.store(false, std::memory_order_release);
   }
 
