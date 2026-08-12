@@ -9,6 +9,5 @@ set_property(SOURCE memcpy.S
 # Stop cmake from prepending lib to the name
 set_target_properties(libskink PROPERTIES PREFIX "")
 target_link_libraries(libskink PUBLIC
-  absl::synchronization
   spdlog::spdlog
 )
