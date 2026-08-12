@@ -1,9 +1,5 @@
 cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
 
-# Prefer clang when present.
-find_program(CMAKE_C_COMPILER NAMES   $ENV{CC}  clang   gcc PATHS ENV PATH NO_DEFAULT_PATH)
-find_program(CMAKE_CXX_COMPILER NAMES $ENV{CXX} clang++ g++ PATHS ENV PATH NO_DEFAULT_PATH)
-
 project(skink LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -19,12 +15,17 @@ find_package(spdlog REQUIRED)
 
 enable_testing()
 
-# Default compile options, enable all warnings and minimum line table debug info
-# to get good stack traces.
-add_compile_options(-Wall -Wextra -Wpedantic -Werror -gmlt)
+# Default compile options and warnings. Clang supports the smaller line-tables-
+# only debug format; GCC does not, so use a portable debug level there.
+add_compile_options(-Wall -Wextra -Wpedantic -Werror)
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-gline-tables-only)
+elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  add_compile_options(-g1)
+endif()
 
 if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-   add_compile_options("-g")
+   add_compile_options(-g)
 
    if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
      # Enable thread annotation checking in clang.
