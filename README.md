@@ -8,7 +8,7 @@ development packages for Google Benchmark, CLI11, GoogleTest, and spdlog. On
 Ubuntu, install them with:
 
 ```sh
-sudo apt-get install cmake libbenchmark-dev libcli11-dev libgtest-dev libspdlog-dev
+sudo apt-get install cmake libbenchmark-dev libcli11-dev libgmock-dev libgtest-dev libspdlog-dev
 ```
 
 Then configure, build, and test with:
